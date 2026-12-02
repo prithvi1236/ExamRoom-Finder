@@ -55,8 +55,10 @@ load_dotenv()
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Kolkata"))
 DB_PATH = os.environ.get("DB_PATH", str(Path(__file__).with_name("examroom.db")))
 ADMIN_IDS = _int_set(os.environ.get("ADMIN_IDS", ""))
-# If set, only these Telegram user IDs (plus admins) may upload PDFs. Empty = anyone.
-TRUSTED_UPLOADERS = _int_set(os.environ.get("TRUSTED_UPLOADERS", "")) | ADMIN_IDS
+# If set, only these Telegram user IDs (plus admins) may upload PDFs. Empty = anyone,
+# even when ADMIN_IDS is set: adding an admin must not lock everyone else out.
+_trusted = _int_set(os.environ.get("TRUSTED_UPLOADERS", ""))
+TRUSTED_UPLOADERS = (_trusted | ADMIN_IDS) if _trusted else set()
 MAX_PDF_MB = float(os.environ.get("MAX_PDF_MB", "10"))
 SEND_DELAY = 0.05  # stay well under Telegram's ~30 msg/s limit
 

@@ -234,6 +234,27 @@ def test_mixed_pdf_keeps_only_upcoming(tmp_path, monkeypatch):
     assert "02-12-2026" not in fake.sent[0][1]
 
 
+@pytest.mark.parametrize(
+    "admins, trusted, expected",
+    [
+        ("", "", set()),             # open to anyone
+        ("42", "", set()),           # an admin alone must NOT restrict uploads
+        ("42", "7,8", {7, 8, 42}),   # restricted: trusted list plus admins
+        ("", "7", {7}),
+    ],
+)
+def test_upload_restriction_config(monkeypatch, admins, trusted, expected):
+    import importlib
+
+    monkeypatch.setenv("ADMIN_IDS", admins)
+    monkeypatch.setenv("TRUSTED_UPLOADERS", trusted)
+    try:
+        assert importlib.reload(bot).TRUSTED_UPLOADERS == expected
+    finally:
+        monkeypatch.undo()
+        importlib.reload(bot)
+
+
 def test_trusted_uploaders_enforced(tmp_path, monkeypatch):
     bot.db = DB(str(tmp_path / "b.db"))
     monkeypatch.setattr(bot, "TRUSTED_UPLOADERS", {42})
