@@ -1,0 +1,20 @@
+# Install on the server:
+#   sudo cp ~/ExamRoom/deploy/examroom.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now examroom
+# Logs: journalctl -u examroom -f
+
+[Unit]
+Description=ExamRoom Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/ExamRoom
+ExecStart=/home/ubuntu/ExamRoom/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
