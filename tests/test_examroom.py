@@ -1,16 +1,22 @@
 import asyncio
 import dataclasses
+import io
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+import zxingcpp
+from PIL import Image
+from telegram import Chat, Message, Update, User
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import bot  # noqa: E402
+import links  # noqa: E402
 from db import DB  # noqa: E402
 from parser import ParseError, normalize_ktu_id, parse_pdf  # noqa: E402
 
@@ -121,6 +127,7 @@ class FakeMessage:
     def __init__(self, document=None, text=None):
         self.document = document
         self.text = text
+        self.photo = ()
         self.replies = []
 
     async def reply_text(self, text, **kw):
@@ -290,3 +297,223 @@ def test_bare_id_lookup_offers_register_button(tmp_path, monkeypatch):
     asyncio.run(bot.on_text(make_update(5, Msg(text="mdl23me048")), SimpleNamespace()))
     assert "Seat: <b>A01</b>" in captured["text"]
     assert captured["markup"].inline_keyboard[0][0].callback_data == "reg:MDL23ME048"
+
+
+# --- Drive links and QR codes --------------------------------------------
+FILE_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+DRIVE_URL = f"https://drive.google.com/file/d/{FILE_ID}/view?usp=sharing"
+
+
+@pytest.fixture(autouse=True)
+def forget_downloads():
+    links._downloaded_at.clear()
+
+
+def fetch(url, handler, max_bytes=10_000_000):
+    return asyncio.run(links.fetch_pdf(url, max_bytes, httpx.MockTransport(handler)))
+
+
+def qr_png(text):
+    buf = io.BytesIO()
+    code = zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.QRCode)
+    img = code.to_image(scale=6)
+    Image.frombytes("L", img.shape[::-1], bytes(memoryview(img))).save(buf, "PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("url", [
+    DRIVE_URL,
+    f"drive.google.com/file/d/{FILE_ID}",
+    f"https://drive.google.com/file/u/1/d/{FILE_ID}/edit",
+    f"https://drive.google.com/open?id={FILE_ID}",
+    f"https://drive.google.com/uc?export=download&id={FILE_ID}",
+])
+def test_drive_url_forms(url):
+    assert links.parse_drive_url(url).file_id == FILE_ID
+
+
+def test_links_found_in_messages():
+    hidden = SimpleNamespace(url=DRIVE_URL)
+    msg = SimpleNamespace(text="Seating is here", entities=[hidden])
+    assert links.message_links(msg) == [DRIVE_URL]
+    msg = SimpleNamespace(text=None, caption=f"see ({DRIVE_URL}), https://example.com/x.pdf")
+    assert links.message_links(msg) == [DRIVE_URL]
+    assert links.supported_links(["MDL23ME048", "https://drive.google.com.evil.test/file/d/x"]) == []
+
+
+def test_short_link_is_followed_to_drive():
+    def handler(req):
+        if req.url.host == "bit.ly":
+            return httpx.Response(301, headers={"location": DRIVE_URL})
+        assert req.url.host == "drive.usercontent.google.com"
+        assert req.url.params["id"] == FILE_ID
+        return httpx.Response(200, content=b"%PDF-1.7 hello")
+
+    assert fetch("bit.ly/seats", handler) == b"%PDF-1.7 hello"
+
+
+@pytest.mark.parametrize("target", ["http://127.0.0.1/x", "http://169.254.169.254/latest", "file:///etc/passwd"])
+def test_short_link_to_other_site_is_never_fetched(target):
+    def handler(req):
+        assert req.url.host == "bit.ly"
+        return httpx.Response(302, headers={"location": target})
+
+    with pytest.raises(links.LinkError, match="doesn't lead to"):
+        fetch("https://bit.ly/x", handler)
+
+
+@pytest.mark.parametrize("response, message", [
+    (httpx.Response(302, headers={"location": "https://accounts.google.com/"}), "Anyone with the link"),
+    (httpx.Response(404), "Anyone with the link"),
+    (httpx.Response(200, html="<p>quota</p>"), "web page"),
+    (httpx.Response(200, content=b"PK zip"), "isn't a PDF"),
+    (httpx.Response(200, content=b"%PDF-" + b"x" * 2000), "too big"),
+    (httpx.Response(500), "Couldn't download"),
+])
+def test_drive_download_failures(response, message):
+    with pytest.raises(links.LinkError, match=message):
+        fetch(DRIVE_URL, lambda req: response, max_bytes=1000)
+
+
+def test_folder_link_is_explained():
+    with pytest.raises(links.LinkError, match="folder"):
+        links.parse_drive_url(f"https://drive.google.com/drive/folders/{FILE_ID}")
+
+
+def _link_ctx(tmp_path, monkeypatch):
+    bot.db = DB(str(tmp_path / "l.db"))
+    monkeypatch.setattr(bot, "SEND_DELAY", 0)
+    monkeypatch.setattr(bot, "TRUSTED_UPLOADERS", set())
+    monkeypatch.setattr(bot, "today", lambda: EXAM_DAY)
+    bot.db.register(111, "MDL23ME048")
+    fetched = []
+
+    async def fake_fetch(url, max_bytes):
+        fetched.append(url)
+        return SAMPLE.read_bytes()
+
+    monkeypatch.setattr(links, "fetch_pdf", fake_fetch)
+    tasks = []
+    ctx = SimpleNamespace(
+        bot=FakeBot(), args=[], application=SimpleNamespace(create_task=tasks.append)
+    )
+    return ctx, tasks, fetched
+
+
+@pytest.mark.parametrize("kind", ["link", "qr"])
+def test_link_and_qr_notify_like_a_pdf(tmp_path, monkeypatch, kind):
+    ctx, tasks, fetched = _link_ctx(tmp_path, monkeypatch)
+    if kind == "link":
+        msg, handler = FakeMessage(text=f"Seating: {DRIVE_URL}"), bot.on_link
+    else:
+        msg, handler = FakeMessage(), bot.on_image
+        msg.photo = [make_doc(b"thumbnail"), make_doc(qr_png(DRIVE_URL))]
+
+    async def run():
+        await handler(make_update(999, msg), ctx)
+        for t in tasks:
+            await t
+
+    asyncio.run(run())
+    assert fetched == [DRIVE_URL]
+    assert "742 students in 21 rooms" in msg.replies[0]
+    assert [chat for chat, _ in ctx.bot.sent] == [111]
+
+
+@pytest.mark.parametrize("image, chat_type, reply", [
+    ("blank", "private", "couldn't find a QR code"),
+    ("blank", "group", None),
+    ("upi://pay?pa=x@bank", "private", "doesn't lead to a Google Drive file"),
+    ("corrupt", "private", "Couldn't open that image"),
+])
+def test_unusable_images(tmp_path, monkeypatch, image, chat_type, reply):
+    ctx, _, fetched = _link_ctx(tmp_path, monkeypatch)
+    if image == "blank":
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 200), "white").save(buf, "PNG")
+        data = buf.getvalue()
+    else:
+        data = b"nope" if image == "corrupt" else qr_png(image)
+    msg = FakeMessage()
+    msg.photo = [make_doc(data)]
+    asyncio.run(bot.on_image(make_update(9, msg, chat_type), ctx))
+    assert fetched == []
+    assert (reply in msg.replies[0]) if reply else msg.replies == []
+
+
+def test_untrusted_user_cannot_submit_links(tmp_path, monkeypatch):
+    ctx, _, fetched = _link_ctx(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot, "TRUSTED_UPLOADERS", {42})
+    msg = FakeMessage(text=DRIVE_URL)
+    asyncio.run(bot.on_link(make_update(7, msg), ctx))
+    assert fetched == [] and "approved uploaders" in msg.replies[0]
+
+
+@pytest.mark.parametrize("text, expected", [
+    (DRIVE_URL, "on_link"), ("MDL23ME048", "on_text"), ("https://example.com/a", "on_text"),
+])
+def test_text_routing(text, expected):
+    app = bot.build_app("123:abc")
+    chat = Chat(1, "private")
+    message = Message(1, datetime(2026, 12, 1), chat, text=text, from_user=User(1, "A", False))
+    update = Update(1, message=message)
+    hit = next(h for h in app.handlers[0] if h.check_update(update))
+    assert hit.callback.__name__ == expected
+
+
+def test_same_drive_file_downloaded_once_per_window(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(links.time, "monotonic", lambda: clock[0])
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200, content=b"%PDF-1.7")
+
+    fetch(DRIVE_URL, handler)
+    clock[0] += 30 * 60 - 1
+    with pytest.raises(links.RecentlyDownloaded, match="30 minutes"):
+        fetch(f"https://drive.google.com/open?id={FILE_ID}", handler)  # same file, other link
+    assert len(calls) == 1
+    clock[0] += 1
+    fetch(DRIVE_URL, handler)  # window over: a revised PDF gets picked up
+    assert len(calls) == 2
+
+
+def test_failed_download_can_be_retried_at_once():
+    with pytest.raises(links.LinkError):
+        fetch(DRIVE_URL, lambda req: httpx.Response(404))
+    assert fetch(DRIVE_URL, lambda req: httpx.Response(200, content=b"%PDF-1.7")) == b"%PDF-1.7"
+
+
+def test_simultaneous_links_download_once():
+    calls = []
+
+    async def handler(req):
+        calls.append(req)
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, content=b"%PDF-1.7")
+
+    async def run():
+        transport = httpx.MockTransport(handler)
+        return await asyncio.gather(
+            *(links.fetch_pdf(DRIVE_URL, 1000, transport) for _ in range(5)), return_exceptions=True
+        )
+
+    results = asyncio.run(run())
+    assert len(calls) == 1
+    assert results[0] == b"%PDF-1.7"
+    assert all(isinstance(r, links.RecentlyDownloaded) for r in results[1:])
+
+
+def test_repeat_link_reply(tmp_path, monkeypatch):
+    ctx, _, _ = _link_ctx(tmp_path, monkeypatch)
+
+    async def recent(url, max_bytes):
+        raise links.RecentlyDownloaded("Already checked")
+
+    monkeypatch.setattr(links, "fetch_pdf", recent)
+    for chat_type, replies in (("private", ["👍 Already checked"]), ("group", [])):
+        msg = FakeMessage(text=DRIVE_URL)
+        asyncio.run(bot.on_link(make_update(9, msg, chat_type), ctx))
+        assert msg.replies == replies

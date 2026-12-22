@@ -3,7 +3,7 @@
 A Telegram bot that tells KTU students their exam seat as soon as the seating-arrangement PDF comes out.
 
 - Students send **`/register MDL23ME048`** once.
-- Anyone who gets the seating PDF **forwards it to the bot**.
+- Anyone who gets the seating PDF **forwards it to the bot**. A **Google Drive link** or a **photo of a QR code** for one works too.
 - The bot parses it and messages each registered student their **course code, date, FN/AN, room and seat**.
 - If a **revised PDF** moves someone, they get a "Seat changed" message showing the old seat.
 
@@ -62,11 +62,21 @@ help - How it works
 | `/whoami` | Show your Telegram user ID (for `ADMIN_IDS` / `TRUSTED_UPLOADERS`) |
 | `/stats` | Admins only: registration counts |
 | *(send a PDF)* | Parse it and notify everyone listed |
+| *(send a Google Drive link)* | Download the PDF, then the same |
+| *(send a photo of a QR code)* | Read the Drive link in it, then the same |
 
 Share link: `https://t.me/<your_bot>?start=MDL23ME048` registers that ID in one tap.
 
 ### Using it in a class Telegram group
 Add the bot to the group. To let it see PDFs posted there, either make it a group admin or turn off privacy mode (BotFather → `/setprivacy` → Disable). In groups it stays quiet except to confirm a successful parse.
+
+## Drive links and QR codes
+
+- The Drive file must be shared as **"Anyone with the link"**. The bot has no Google account, so it can't open files restricted to college accounts. It needs no API key.
+- The link must point to the PDF itself, not a folder or a Google Doc.
+- Common short links (bit.ly, tinyurl.com and others in `SHORTENERS` in `links.py`) are followed if they lead to Drive. Other sites are never opened, because anyone can send the bot a link.
+- A Drive file is downloaded at most once every 30 minutes, however many people send its link or QR code. After that it's checked again, because a revised PDF can keep the same link. To share a revision sooner, send the PDF itself.
+- `MAX_PDF_MB` and `TRUSTED_UPLOADERS` apply here too.
 
 ## Trust and privacy
 

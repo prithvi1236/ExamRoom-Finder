@@ -1,7 +1,8 @@
 """ExamRoom Telegram bot.
 
 Students register their KTU ID. Anyone (or only trusted uploaders, if configured)
-forwards a seating-arrangement PDF to the bot; it parses the PDF and messages
+sends a seating-arrangement PDF to the bot, as a file, a Google Drive link or a
+photo of a QR code for one; it parses the PDF and messages
 every registered student their course, date, session, room and seat.
 """
 
@@ -29,6 +30,7 @@ from telegram.ext import (
     filters,
 )
 
+import links
 from db import DB, Change
 from parser import Allocation, ParseError, normalize_ktu_id, parse_pdf, weekday
 
@@ -111,7 +113,7 @@ HELP = (
     "<b>Your IDs:</b> /myids\n"
     "<b>Stop:</b> <code>/unregister MDL23ME048</code> or /unregister for all\n\n"
     "<b>Got the seating PDF?</b> Forward it here and everyone registered "
-    "gets notified."
+    "gets notified. A Google Drive link or a photo of its QR code works too."
 )
 
 
@@ -254,9 +256,14 @@ async def cmd_seat(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """A bare KTU ID in a private chat = look it up and offer to register."""
-    ktu_id = normalize_ktu_id(update.effective_message.text)
+    text = update.effective_message.text
+    ktu_id = normalize_ktu_id(text)
     if ktu_id:
         await _reply_lookup(update, ktu_id, offer_register=True)
+    elif "://" in text:
+        await update.effective_message.reply_text(
+            "I can only open Google Drive links. Send the PDF's Drive link, or the PDF itself."
+        )
     else:
         await update.effective_message.reply_text(
             "Send your KTU ID (e.g. MDL23ME048), or /help.", parse_mode=ParseMode.HTML
@@ -286,22 +293,96 @@ async def cmd_whoami(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # --- PDF intake ----------------------------------------------------------
+def _is_private(update: Update) -> bool:
+    return update.effective_chat.type == ChatType.PRIVATE
+
+
+async def _reply_private(update: Update, text: str) -> None:
+    """Explain a problem in private chats; stay quiet in groups."""
+    if _is_private(update):
+        await update.effective_message.reply_text(text)
+
+
+async def _may_upload(update: Update) -> bool:
+    if TRUSTED_UPLOADERS and update.effective_user.id not in TRUSTED_UPLOADERS:
+        await _reply_private(update, "Only approved uploaders can submit seating PDFs to this bot.")
+        return False
+    return True
+
+
+def _too_big(file_size: int | None) -> bool:
+    return bool(file_size and file_size > MAX_PDF_MB * 1024 * 1024)
+
+
+async def _download_attachment(attachment) -> bytes:
+    return bytes(await (await attachment.get_file()).download_as_bytearray())
+
+
 async def on_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    doc = update.effective_message.document
+    if not await _may_upload(update):
+        return
+    if _too_big(doc.file_size):
+        await _reply_private(update, f"That PDF is over {MAX_PDF_MB:g} MB, too big to be a seating list.")
+        return
+    await _ingest_pdf(update, ctx, await _download_attachment(doc))
+
+
+async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """A message containing a Google Drive link (or a short link to one)."""
+    if await _may_upload(update):
+        await _ingest_links(update, ctx, links.message_links(update.effective_message))
+
+
+async def on_image(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """A photo or image file: use a link in its caption, else look for a QR code."""
     msg = update.effective_message
-    doc = msg.document
+    if not await _may_upload(update):
+        return
+    urls = links.message_links(msg)
+    if not urls:
+        image = msg.photo[-1] if msg.photo else msg.document  # last photo size is the largest
+        if _too_big(image.file_size):
+            await _reply_private(update, "That image is too large. Send a smaller photo of the QR code.")
+            return
+        try:
+            codes = await asyncio.to_thread(links.read_qr, await _download_attachment(image))
+        except links.LinkError as exc:
+            await _reply_private(update, f"❌ {exc}")
+            return
+        if not codes:
+            await _reply_private(
+                update,
+                "I couldn't find a QR code in that image. Try a closer, sharper photo, "
+                "or send the PDF or its Google Drive link.",
+            )
+            return
+        urls = links.supported_links(codes)
+        if not urls:
+            await _reply_private(update, "That QR code doesn't lead to a Google Drive file.")
+            return
+    await _ingest_links(update, ctx, urls)
+
+
+async def _ingest_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE, urls: list[str]) -> None:
+    for url in urls:
+        try:
+            data = await links.fetch_pdf(url, int(MAX_PDF_MB * 1024 * 1024))
+        except links.RecentlyDownloaded as exc:
+            await _reply_private(update, f"👍 {exc}")
+            continue
+        except links.LinkError as exc:
+            log.info("link from %s rejected: %s", update.effective_user.id, exc)
+            await _reply_private(update, f"❌ {exc}")
+            continue
+        await _ingest_pdf(update, ctx, data)
+
+
+async def _ingest_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE, data: bytes) -> None:
+    """Parse a PDF from any source, store its seats and notify registered students."""
+    msg = update.effective_message
     user = update.effective_user
-    private = update.effective_chat.type == ChatType.PRIVATE
-
-    if TRUSTED_UPLOADERS and user.id not in TRUSTED_UPLOADERS:
-        if private:
-            await msg.reply_text("Only approved uploaders can submit seating PDFs to this bot.")
-        return
-    if doc.file_size and doc.file_size > MAX_PDF_MB * 1024 * 1024:
-        if private:
-            await msg.reply_text(f"That PDF is over {MAX_PDF_MB:g} MB, too big to be a seating list.")
-        return
-
-    data = bytes(await (await doc.get_file()).download_as_bytearray())
+    private = _is_private(update)
     pdf_hash = hashlib.sha256(data).hexdigest()
 
     async with _upload_lock:
@@ -354,6 +435,11 @@ async def on_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         ctx.application.create_task(broadcast(ctx.bot, per_chat))
 
 
+class _HasLink(filters.MessageFilter):
+    def filter(self, message) -> bool:
+        return bool(links.message_links(message))
+
+
 # --- main ----------------------------------------------------------------
 def build_app(token: str) -> Application:
     app = Application.builder().token(token).build()
@@ -368,6 +454,11 @@ def build_app(token: str) -> Application:
     app.add_handler(CallbackQueryHandler(on_register_button, pattern=r"^reg:"))
     app.add_handler(
         MessageHandler(filters.Document.PDF | filters.Document.FileExtension("pdf"), on_pdf)
+    )
+    # block=False: a slow download must not hold up everyone else's messages.
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image, block=False))
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND & _HasLink(), on_link, block=False)
     )
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_text)
