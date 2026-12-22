@@ -14,7 +14,7 @@ import html
 import logging
 import os
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -435,6 +435,41 @@ async def _ingest_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE, data: byte
         ctx.application.create_task(broadcast(ctx.bot, per_chat))
 
 
+# --- background cleanup --------------------------------------------------
+def purge_expired() -> int:
+    """Delete seats 24 hours after the start of their exam date, i.e. once that day is over."""
+    removed = db.purge_before(today())
+    if removed:
+        log.info("deleted %d seat allocations for past exams", removed)
+    return removed
+
+
+def _until_next_purge(now: datetime) -> float:
+    """Seconds until just after midnight, but at most an hour in case the clock changes."""
+    midnight = datetime.combine(now.date() + timedelta(days=1), time.min, now.tzinfo)
+    return min((midnight - now).total_seconds() + 1, 3600)
+
+
+async def purge_loop() -> None:
+    while True:
+        try:
+            purge_expired()
+        except Exception:
+            log.exception("deleting past seats failed; will retry")
+        await asyncio.sleep(_until_next_purge(datetime.now(TZ)))
+
+
+async def _start_background(app: Application) -> None:
+    app.bot_data["purge_task"] = asyncio.create_task(purge_loop())
+
+
+async def _stop_background(app: Application) -> None:
+    task = app.bot_data.pop("purge_task", None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 class _HasLink(filters.MessageFilter):
     def filter(self, message) -> bool:
         return bool(links.message_links(message))
@@ -442,7 +477,13 @@ class _HasLink(filters.MessageFilter):
 
 # --- main ----------------------------------------------------------------
 def build_app(token: str) -> Application:
-    app = Application.builder().token(token).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .post_init(_start_background)
+        .post_stop(_stop_background)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("register", cmd_register))

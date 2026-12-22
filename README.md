@@ -82,7 +82,7 @@ Add the bot to the group. To let it see PDFs posted there, either make it a grou
 
 - **Who can upload:** By default anyone can forward a PDF, which is what makes this fast. If someone abuses it with fake PDFs, set `TRUSTED_UPLOADERS` to a list of class reps. Every notification ends with a reminder to double-check the notice board.
 - **No names stored:** Only KTU ID → course, date, session, room and seat. The PDF itself is discarded after parsing; only its SHA-256 hash is kept, to skip duplicate forwards.
-- **Past exams are ignored:** A PDF for an exam before today is neither stored nor notified (the uploader is told why). Seats for exams that are over are deleted on the next upload.
+- **Past exams are ignored:** A PDF for an exam before today is neither stored nor notified (the uploader is told why). A background job deletes seats 24 hours after the start of their exam date, i.e. at midnight (`TIMEZONE`) when the exam day ends. It also runs at startup, to catch up after downtime.
 - **Blocked users:** If someone blocks the bot, their registrations are removed automatically.
 
 ## How parsing works

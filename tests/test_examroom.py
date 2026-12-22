@@ -2,7 +2,7 @@ import asyncio
 import dataclasses
 import io
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -112,6 +112,57 @@ def test_purge_old_exams(parsed, tmp_path):
     assert d.purge_before(EXAM_DAY) == 0
     assert d.purge_before(date(2026, 12, 3)) == 742
     assert d.lookup("MDL23ME048") == []
+
+
+# --- background cleanup --------------------------------------------------
+def test_purge_waits_until_exam_day_is_over(parsed, tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "db", DB(str(tmp_path / "p.db")), raising=False)
+    later = dataclasses.replace(parsed.allocations[0], exam_date=date(2026, 12, 4))
+    bot.db.register(1, "MDL23ME048")
+    bot.db.upsert_allocations([*parsed.allocations, later], "h1")
+
+    monkeypatch.setattr(bot, "today", lambda: EXAM_DAY)
+    assert bot.purge_expired() == 0
+    monkeypatch.setattr(bot, "today", lambda: date(2026, 12, 3))
+    assert bot.purge_expired() == 742
+    assert bot.db.lookup(later.ktu_id) == [later]          # future exam kept
+    assert bot.db.ids_for_chat(1) == ["MDL23ME048"]        # registration kept
+
+
+@pytest.mark.parametrize(
+    "clock, seconds",
+    [((23, 59, 30), 31), ((0, 0, 1), 3600), ((12, 0, 0), 3600)],
+)
+def test_purge_is_timed_for_midnight(clock, seconds):
+    now = datetime(2026, 12, 2, *clock, tzinfo=bot.TZ)
+    assert bot._until_next_purge(now) == seconds
+    if seconds < 3600:
+        assert (now + timedelta(seconds=seconds)).date() == date(2026, 12, 3)
+
+
+def test_purge_loop_runs_at_start_survives_errors_and_stops(monkeypatch):
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(bot, "purge_expired", flaky)
+    monkeypatch.setattr(bot, "_until_next_purge", lambda now: 0)
+    app = bot.build_app("123:TEST")
+    assert app.post_init and app.post_stop
+
+    async def scenario():
+        await app.post_init(app)
+        task = app.bot_data["purge_task"]
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert len(calls) >= 2 and not task.done()
+        await app.post_stop(app)
+        assert task.cancelled()
+
+    asyncio.run(scenario())
 
 
 # --- bot flow with a fake Telegram ---------------------------------------
